@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Organiser</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="left-column" aria-label="Organiser timeline">
+        <button
+          class="menu-button"
+          type="button"
+          aria-label="Open metadata menu"
+          aria-expanded="false"
+        >
+          <span></span>
+          <span></span>
+          <span></span>
+        </button>
+        <div class="metadata-menu" hidden>
+          <h2>Location</h2>
+          <div class="menu-location">Brisbane, Australia</div>
+          <h2>Metadata</h2>
+          <label class="metadata-option">
+            <input type="checkbox" data-metadata-toggle="daylight" checked />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Daylight</span>
+          </label>
+          <label class="metadata-option">
+            <input type="checkbox" data-metadata-toggle="temperature" />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Temperature (WIP)</span>
+          </label>
+          <label class="metadata-option">
+            <input type="checkbox" data-metadata-toggle="weather" />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Weather (WIP)</span>
+          </label>
+          <h2>Data</h2>
+          <button class="data-action" type="button" data-export-state>Export</button>
+          <button class="data-action" type="button" data-import-trigger>Import</button>
+          <input type="file" accept="application/json,.json" data-import-state hidden />
+        </div>
+        <div class="import-confirmation" data-import-confirmation hidden>
+          <div class="import-confirmation-panel">
+            <p>Importing a backup will replace all existing data with your import file. Proceed with the import?</p>
+            <div class="import-confirmation-actions">
+              <button type="button" data-import-cancel>Cancel</button>
+              <button type="button" data-import-proceed>Proceed with Import</button>
+            </div>
+          </div>
+        </div>
+        <div class="life-timeline" id="life-timeline" aria-label="Life timeline"></div>
+      </section>
+      <section class="right-column" id="timeline" aria-label="Day timeline">
+        <button
+          class="now-jump-button"
+          type="button"
+          aria-label="Jump to now"
+          hidden
+        ></button>
+      </section>
+    </main>
+    <script src="script.js"></script>
+  </body>
+</html>
