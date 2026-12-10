@@ -12,7 +12,6 @@ const importCancelButton = document.querySelector("[data-import-cancel]");
 const importProceedButton = document.querySelector("[data-import-proceed]");
 const STORAGE_KEY = "organiser-state-v1";
 let nextTaskId = 1;
-let nextPeriodId = 1;
 let nextHourlyLinkId = 1;
 let draggedTaskBlock = [];
 let draggedCalendarLinkId = null;
@@ -20,9 +19,9 @@ let currentDropTarget = null;
 let currentDropPosition = "after";
 let selectedCalendarLinkId = null;
 let calendarDrag = null;
+let calendarCreate = null;
 let calendarPreview = null;
 let lastDeletedCalendarLink = null;
-let isRestoringState = false;
 let saveTimer = null;
 
 const organiserState = {
@@ -41,12 +40,9 @@ function loadSavedState() {
 }
 
 function scheduleStateSave() {
-  if (isRestoringState) {
-    return;
-  }
-
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
+    organiserState.periods = Object.keys(organiserState.periodById);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(organiserState));
   }, 100);
 }
@@ -442,6 +438,224 @@ function getDateOffset(baseDate, offset) {
   );
 }
 
+function parseDateKey(dateKey) {
+  const [year, month, day] = dateKey.split("-").map(Number);
+
+  return new Date(year, month - 1, day);
+}
+
+// Calendar-day counter that ignores DST/timezone so day arithmetic is exact.
+function getDayNumber(date) {
+  return Math.round(
+    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / dayMs
+  );
+}
+
+function dateFromDayNumber(dayNumber) {
+  const utc = new Date(dayNumber * dayMs);
+
+  return new Date(utc.getUTCFullYear(), utc.getUTCMonth(), utc.getUTCDate());
+}
+
+// Weeks start on Monday; day number 4 (5 Jan 1970) was a Monday.
+function getWeekIndex(date) {
+  return Math.floor((getDayNumber(date) - 4) / 7);
+}
+
+function getWeekStart(weekIndex) {
+  return dateFromDayNumber(weekIndex * 7 + 4);
+}
+
+function getQuarter(date) {
+  return Math.floor(date.getMonth() / 3) + 1;
+}
+
+function getPeriodId(type, date) {
+  switch (type) {
+    case "year":
+      return `year-${date.getFullYear()}`;
+    case "quarter":
+      return `quarter-${date.getFullYear()}-Q${getQuarter(date)}`;
+    case "month":
+      return `month-${getDateKey(date).slice(0, 7)}`;
+    case "week":
+      return `week-${getDateKey(getWeekStart(getWeekIndex(date)))}`;
+    default:
+      return `day-${getDateKey(date)}`;
+  }
+}
+
+function describePeriod(periodId) {
+  const separator = periodId.indexOf("-");
+  const type = periodId.slice(0, separator);
+  const value = periodId.slice(separator + 1);
+
+  if (type === "year") {
+    return { id: periodId, type, label: value, date: null };
+  }
+
+  if (type === "quarter") {
+    const [year, quarter] = value.split("-");
+    return { id: periodId, type, label: `${quarter} ${year}`, date: null };
+  }
+
+  if (type === "month") {
+    const [year, month] = value.split("-").map(Number);
+    return {
+      id: periodId,
+      type,
+      label: `${monthNames[month - 1]} ${year}`,
+      date: null,
+    };
+  }
+
+  if (type === "week") {
+    const start = parseDateKey(value);
+    return {
+      id: periodId,
+      type,
+      label: formatWeekHeading(start, getDateOffset(start, 6)),
+      date: null,
+    };
+  }
+
+  if (type === "day") {
+    const date = parseDateKey(value);
+    return {
+      id: periodId,
+      type,
+      label: formatShortDay(date),
+      date: date.toISOString(),
+      dateKey: value,
+    };
+  }
+
+  return null;
+}
+
+// Year/quarter/month headings sit directly above the day that starts them.
+function getWeekPeriodIds(weekIndex) {
+  const start = getWeekStart(weekIndex);
+  const ids = [getPeriodId("week", start)];
+
+  for (let offset = 0; offset < 7; offset += 1) {
+    const date = getDateOffset(start, offset);
+
+    if (date.getDate() === 1) {
+      if (date.getMonth() === 0) {
+        ids.push(getPeriodId("year", date));
+      }
+      if (date.getMonth() % 3 === 0) {
+        ids.push(getPeriodId("quarter", date));
+      }
+      ids.push(getPeriodId("month", date));
+    }
+    ids.push(getPeriodId("day", date));
+  }
+
+  return ids;
+}
+
+function ensurePeriodRecord(periodId) {
+  if (!organiserState.periodById[periodId]) {
+    const descriptor = describePeriod(periodId);
+
+    organiserState.periodById[periodId] = {
+      id: periodId,
+      label: descriptor?.label || periodId,
+      type: descriptor?.type || "unknown",
+      date: descriptor?.date || null,
+      collapsed: false,
+      taskIds: [],
+    };
+  }
+
+  return organiserState.periodById[periodId];
+}
+
+function parseLegacyPeriodId(period, position, order, periodById) {
+  const label = String(period.label || "");
+
+  if (period.type === "day" && period.date) {
+    return getPeriodId("day", new Date(period.date));
+  }
+
+  if (period.type === "week") {
+    const firstDay = order
+      .slice(position + 1)
+      .map((id) => periodById[id])
+      .find((item) => item?.type === "day" && item.date);
+    return firstDay ? getPeriodId("week", new Date(firstDay.date)) : null;
+  }
+
+  if (period.type === "month") {
+    const [monthName, year] = label.split(" ");
+    const month = monthNames.indexOf(monthName);
+    return month >= 0 && year ? getPeriodId("month", new Date(Number(year), month, 1)) : null;
+  }
+
+  if (period.type === "quarter") {
+    const match = label.match(/^Q([1-4]) (\d{4})$/);
+    return match ? `quarter-${match[2]}-Q${match[1]}` : null;
+  }
+
+  if (period.type === "year" && /^\d{4}$/.test(label)) {
+    return `year-${label}`;
+  }
+
+  return null;
+}
+
+// Older saves used sequential "period-N" ids tied to a fixed July 2026 layout.
+function migrateLegacyState(state) {
+  const legacyIds = Object.keys(state.periodById || {}).filter((id) =>
+    /^period-\d+$/.test(id)
+  );
+
+  if (legacyIds.length === 0) {
+    return state;
+  }
+
+  const order = Array.isArray(state.periods) ? state.periods : legacyIds;
+  const idMap = {};
+  const periodById = {};
+
+  order.forEach((legacyId, position) => {
+    const period = state.periodById[legacyId];
+    const newId = period && parseLegacyPeriodId(period, position, order, state.periodById);
+
+    if (newId) {
+      idMap[legacyId] = newId;
+    }
+  });
+
+  Object.entries(state.periodById).forEach(([periodId, period]) => {
+    const newId = idMap[periodId] || periodId;
+    const existing = periodById[newId];
+
+    if (existing) {
+      existing.taskIds.push(...(period.taskIds || []));
+      existing.collapsed = existing.collapsed || Boolean(period.collapsed);
+      return;
+    }
+
+    const descriptor = describePeriod(newId);
+    periodById[newId] = {
+      ...period,
+      id: newId,
+      label: descriptor?.label || period.label,
+      taskIds: [...(period.taskIds || [])],
+    };
+  });
+
+  const tasks = {};
+  Object.entries(state.tasks || {}).forEach(([taskId, task]) => {
+    tasks[taskId] = { ...task, periodId: idMap[task.periodId] || task.periodId };
+  });
+
+  return { ...state, periods: Object.keys(periodById), periodById, tasks };
+}
+
 function createTimeRow(label) {
   const row = document.createElement("div");
   const text = document.createElement("span");
@@ -460,7 +674,8 @@ function createMetadataBar(className) {
   return bar;
 }
 
-function createDay(date, offset) {
+function createDay(dayNumber) {
+  const date = dateFromDayNumber(dayNumber);
   const day = document.createElement("div");
   const header = document.createElement("div");
   const body = document.createElement("div");
@@ -469,12 +684,7 @@ function createDay(date, offset) {
   const blockLayer = document.createElement("div");
 
   day.className = "day";
-  day.dataset.dayOffset = String(offset);
   day.dataset.date = getDateKey(date);
-  if (offset === 0) {
-    day.classList.add("current-day");
-    day.id = "current-day";
-  }
 
   header.className = "day-header";
   header.textContent = formatDayHeader(date);
@@ -493,86 +703,158 @@ function createDay(date, offset) {
   blockLayer.className = "calendar-block-layer";
   hours.append(blockLayer);
 
-  if (offset === 0) {
-    const nowMarker = document.createElement("div");
-    const nowLabel = document.createElement("span");
-
-    nowMarker.className = "now-marker";
-    nowMarker.setAttribute("aria-live", "polite");
-    nowLabel.className = "now-label";
-    nowMarker.append(nowLabel);
-    hours.append(nowMarker);
-  }
-
   body.append(metadata, hours);
   day.append(header, body);
+
+  applyTimelineDayStatus(day, getDateKey(new Date()));
+  applyDayMetadata(day);
+  applyMetadataVisibility(day);
+  organiserState.hourlyLinks.forEach((link) => {
+    if (link.date === day.dataset.date) {
+      blockLayer.append(createCalendarBlock(link));
+    }
+  });
 
   return day;
 }
 
-function isSameDate(firstDate, secondDate) {
-  return (
-    firstDate.getFullYear() === secondDate.getFullYear() &&
-    firstDate.getMonth() === secondDate.getMonth() &&
-    firstDate.getDate() === secondDate.getDate()
-  );
+function applyTimelineDayStatus(day, todayKey) {
+  const isToday = day.dataset.date === todayKey;
+
+  day.classList.toggle("current-day", isToday);
+  if (isToday) {
+    day.id = "current-day";
+  } else if (day.id === "current-day") {
+    day.removeAttribute("id");
+  }
 }
 
-function createPeriodSection({ label, type, date }) {
+function applyDayPeriodStatus(section, todayKey) {
+  const dateKey = section.dataset.dateKey;
+  const heading = section.querySelector(".period-heading");
+
+  if (!dateKey || !heading) {
+    return;
+  }
+
+  const isToday = dateKey === todayKey;
+  const existing = heading.querySelectorAll(
+    ".period-current-marker, .period-current-time"
+  );
+
+  section.classList.toggle("is-past-day", dateKey < todayKey);
+  section.classList.toggle("current-period-day", isToday);
+
+  if (isToday && existing.length === 0) {
+    const marker = document.createElement("span");
+    const time = document.createElement("span");
+    const now = new Date();
+
+    marker.className = "period-current-marker";
+    marker.textContent = "\u2022";
+    time.className = "period-current-time";
+    time.innerHTML = formatClassicTime(now, now.getSeconds() % 2 === 0);
+    heading.append(marker, time);
+  } else if (!isToday) {
+    existing.forEach((element) => element.remove());
+  }
+}
+
+function createPeriodSection(periodId, todayKey) {
+  const descriptor = describePeriod(periodId);
+  const record = organiserState.periodById[periodId];
   const section = document.createElement("section");
   const heading = document.createElement("div");
   const title = document.createElement("span");
   const body = document.createElement("div");
   const taskList = document.createElement("div");
-  const today = new Date();
-  const periodId = `period-${nextPeriodId}`;
-  nextPeriodId += 1;
+  const isCollapsed = Boolean(record?.collapsed);
 
-  section.className = `period-section period-${type}`;
+  section.className = `period-section period-${descriptor.type}`;
   section.dataset.periodId = periodId;
-  if (date) {
-    section.dataset.date = date.toISOString();
-    if (date < new Date(today.getFullYear(), today.getMonth(), today.getDate())) {
-      section.classList.add("is-past-day");
-    }
+  if (descriptor.dateKey) {
+    section.dataset.date = descriptor.date;
+    section.dataset.dateKey = descriptor.dateKey;
   }
+  section.classList.toggle("is-collapsed", isCollapsed);
   heading.className = "period-heading";
   heading.setAttribute("role", "button");
   heading.setAttribute("tabindex", "0");
-  heading.setAttribute("aria-expanded", "true");
+  heading.setAttribute("aria-expanded", String(!isCollapsed));
   title.className = "period-title";
-  title.textContent = label;
+  title.textContent = descriptor.label;
   body.className = "period-body";
   taskList.className = "task-list";
-  taskList.setAttribute("aria-label", `${label} tasks`);
-
-  organiserState.periods.push(periodId);
-  organiserState.periodById[periodId] = {
-    id: periodId,
-    label,
-    type,
-    date: date ? date.toISOString() : null,
-    collapsed: false,
-    taskIds: [],
-  };
+  taskList.setAttribute("aria-label", `${descriptor.label} tasks`);
 
   heading.append(title);
-
-  if (date && isSameDate(date, today)) {
-    const marker = document.createElement("span");
-    const time = document.createElement("span");
-
-    section.classList.add("current-period-day");
-    marker.className = "period-current-marker";
-    marker.textContent = "•";
-    time.className = "period-current-time";
-    heading.append(marker, time);
-  }
-
   body.append(taskList);
   section.append(heading, body);
+  applyDayPeriodStatus(section, todayKey);
+  populateTaskList(taskList, record?.taskIds || []);
 
   return section;
+}
+
+function getLinksByTaskId() {
+  const linksByTaskId = new Map();
+
+  organiserState.hourlyLinks.forEach((link) => {
+    if (!linksByTaskId.has(link.taskId)) {
+      linksByTaskId.set(link.taskId, []);
+    }
+    linksByTaskId.get(link.taskId).push(link);
+  });
+
+  return linksByTaskId;
+}
+
+// Builds task elements from state while detached, so nothing is written back.
+function populateTaskList(list, taskIds) {
+  const groups = [];
+  const linksByTaskId = taskIds.length > 0 ? getLinksByTaskId() : null;
+
+  taskIds.forEach((taskId) => {
+    const savedTask = organiserState.tasks[taskId];
+
+    if (!savedTask) {
+      return;
+    }
+
+    const task = createTaskItem({
+      id: savedTask.id,
+      title: savedTask.title,
+      description: savedTask.description,
+      depth: savedTask.depth,
+    });
+
+    task.classList.remove("is-draft-empty");
+    task.classList.toggle("is-complete", Boolean(savedTask.complete));
+    task.classList.toggle("is-group-collapsed", Boolean(savedTask.groupCollapsed));
+    syncTaskType(task);
+    linkifyTask(task);
+    appendScheduleLabels(task, linksByTaskId.get(String(taskId)) || []);
+    list.append(task);
+
+    if (task.classList.contains("is-group")) {
+      groups.push(task);
+    }
+  });
+
+  groups.forEach(updateGroupVisibility);
+}
+
+function createWeekChunk(weekIndex) {
+  const chunk = document.createElement("div");
+  const todayKey = getDateKey(new Date());
+
+  chunk.className = "week-chunk";
+  chunk.dataset.weekIndex = String(weekIndex);
+  getWeekPeriodIds(weekIndex).forEach((periodId) => {
+    chunk.append(createPeriodSection(periodId, todayKey));
+  });
+
+  return chunk;
 }
 
 function togglePeriodSection(section) {
@@ -583,10 +865,8 @@ function togglePeriodSection(section) {
     heading.setAttribute("aria-expanded", String(!isCollapsed));
   }
 
-  const period = organiserState.periodById[section.dataset.periodId];
-  if (period) {
-    period.collapsed = isCollapsed;
-  }
+  syncPeriodSection(section);
+  scheduleStateSave();
 }
 
 function createTaskItem({ id = null, title = "", description = "", depth = 0 } = {}) {
@@ -670,7 +950,7 @@ function getTaskPeriodId(task) {
 }
 
 function syncTaskState(task) {
-  if (!task?.dataset?.taskId) {
+  if (!task?.dataset?.taskId || !task.isConnected) {
     return;
   }
 
@@ -692,49 +972,59 @@ function syncTaskState(task) {
   };
 }
 
-function syncStateFromDom() {
-  const seenTaskIds = new Set();
+function syncPeriodSection(section, seenTaskIds = null) {
+  const periodId = section.dataset.periodId;
+  const taskIds = [];
+  const stack = [];
+  const isCollapsed = section.classList.contains("is-collapsed");
 
-  document.querySelectorAll(".period-section").forEach((section) => {
-    const period = organiserState.periodById[section.dataset.periodId];
-    const taskIds = [];
-    const stack = [];
+  section.querySelectorAll(".task-item").forEach((task) => {
+    const taskId = task.dataset.taskId;
+    const depth = getTaskDepth(task);
 
-    if (!period) {
-      return;
+    taskIds.push(taskId);
+    seenTaskIds?.add(taskId);
+    syncTaskState(task);
+
+    while (stack.length > depth) {
+      stack.pop();
     }
 
-    period.collapsed = section.classList.contains("is-collapsed");
-
-    section.querySelectorAll(".task-item").forEach((task) => {
-      const taskId = task.dataset.taskId;
-      const depth = getTaskDepth(task);
-
-      taskIds.push(taskId);
-      seenTaskIds.add(taskId);
-      syncTaskState(task);
-
-      while (stack.length > depth) {
-        stack.pop();
-      }
-
-      const parentId = stack[depth - 1] || null;
-      organiserState.tasks[taskId].parentId = parentId;
-      if (parentId && organiserState.tasks[parentId]) {
-        organiserState.tasks[parentId].childIds.push(taskId);
-      }
-      stack[depth] = taskId;
-    });
-
-    period.taskIds = taskIds;
+    const parentId = stack[depth - 1] || null;
+    organiserState.tasks[taskId].parentId = parentId;
+    if (parentId && organiserState.tasks[parentId]) {
+      organiserState.tasks[parentId].childIds.push(taskId);
+    }
+    stack[depth] = taskId;
   });
 
-  Object.keys(organiserState.tasks).forEach((taskId) => {
-    if (!seenTaskIds.has(taskId)) {
+  // Only periods with content are persisted; empty ones are regenerated on demand.
+  if (taskIds.length > 0 || isCollapsed) {
+    const period = ensurePeriodRecord(periodId);
+    period.collapsed = isCollapsed;
+    period.taskIds = taskIds;
+  } else {
+    delete organiserState.periodById[periodId];
+  }
+}
+
+// Mounted periods are reconciled from the DOM; unmounted periods keep their stored state.
+function syncStateFromDom() {
+  const seenTaskIds = new Set();
+  const mountedPeriodIds = new Set();
+
+  lifeTimeline?.querySelectorAll(".period-section").forEach((section) => {
+    mountedPeriodIds.add(section.dataset.periodId);
+    syncPeriodSection(section, seenTaskIds);
+  });
+
+  Object.entries(organiserState.tasks).forEach(([taskId, task]) => {
+    if (!seenTaskIds.has(taskId) && mountedPeriodIds.has(task.periodId)) {
       delete organiserState.tasks[taskId];
     }
   });
 
+  organiserState.periods = Object.keys(organiserState.periodById);
   renderCalendarLinks();
   scheduleStateSave();
 }
@@ -1028,7 +1318,63 @@ function moveTaskNearActiveTier(task) {
 }
 
 function getTodayTaskList() {
-  return document.querySelector(".current-period-day .task-list");
+  return lifeTimeline?.querySelector(".current-period-day .task-list") || null;
+}
+
+// Works whether or not the day's task group is currently mounted.
+function addUntitledTaskToDay(dateKey) {
+  const periodId = `day-${dateKey}`;
+  const list = lifeTimeline?.querySelector(`[data-period-id="${periodId}"] .task-list`);
+
+  if (list) {
+    const task = createTaskItem({ title: "Untitled" });
+    list.append(task);
+    syncStateFromDom();
+    return task.dataset.taskId;
+  }
+
+  const taskId = String(nextTaskId);
+  nextTaskId += 1;
+  organiserState.tasks[taskId] = {
+    id: taskId,
+    periodId,
+    title: "Untitled",
+    description: "",
+    depth: 0,
+    complete: false,
+    isGroup: false,
+    groupCollapsed: false,
+    hiddenByGroup: false,
+    childIds: [],
+    parentId: null,
+  };
+  ensurePeriodRecord(periodId).taskIds.push(taskId);
+  scheduleStateSave();
+  return taskId;
+}
+
+function moveTaskBlockToToday(task) {
+  const block = getTaskBlock(task);
+  const todayList = getTodayTaskList();
+
+  if (todayList) {
+    block.forEach((item) => todayList.append(item));
+    syncStateFromDom();
+    return;
+  }
+
+  syncStateFromDom();
+  const todayPeriod = ensurePeriodRecord(getPeriodId("day", new Date()));
+  block.forEach((item) => {
+    const taskState = organiserState.tasks[item.dataset.taskId];
+
+    item.remove();
+    if (taskState) {
+      taskState.periodId = todayPeriod.id;
+      todayPeriod.taskIds.push(taskState.id);
+    }
+  });
+  syncStateFromDom();
 }
 
 function restoreCalendarLinkAsTask(linkId, list) {
@@ -1114,14 +1460,9 @@ function minutesToClassicTime(minutes) {
 }
 
 function formatScheduledText(link) {
-  const [year, month, day] = link.date.split("-").map(Number);
-  const date = new Date(year, month - 1, day);
-
-  return `Scheduled ${minutesToClassicTime(link.startMinute)} ${formatShortDay(date)}`;
-}
-
-function getCalendarLayerForDate(dateKey) {
-  return document.querySelector(`.day[data-date="${dateKey}"] .calendar-block-layer`);
+  return `Scheduled ${minutesToClassicTime(link.startMinute)} ${formatShortDay(
+    parseDateKey(link.date)
+  )}`;
 }
 
 function getCalendarPositionFromEvent(event, dayHours) {
@@ -1185,77 +1526,106 @@ function undoDeletedCalendarLink() {
   scheduleStateSave();
 }
 
-function renderTaskScheduleLabels() {
-  document.querySelectorAll(".task-schedule").forEach((label) => label.remove());
+function appendScheduleLabels(task, links) {
+  const main = task.querySelector(".task-main");
+  const description = main?.querySelector(".task-description");
 
-  organiserState.hourlyLinks.forEach((link) => {
-    const task = document.querySelector(`.task-item[data-task-id="${link.taskId}"]`);
-    const main = task?.querySelector(".task-main");
+  if (!main) {
+    return;
+  }
 
-    if (!main) {
-      return;
-    }
-
+  links.forEach((link) => {
     const label = document.createElement("div");
-    const description = main.querySelector(".task-description");
     label.className = "task-schedule";
     label.textContent = formatScheduledText(link);
     main.insertBefore(label, description);
   });
 }
 
-function renderCalendarLinks() {
-  document.querySelectorAll(".calendar-block").forEach((block) => block.remove());
+function renderTaskScheduleLabels() {
+  if (!lifeTimeline) {
+    return;
+  }
 
-  organiserState.hourlyLinks.forEach((link) => {
-    const layer = getCalendarLayerForDate(link.date);
+  const linksByTaskId = getLinksByTaskId();
 
-    if (!layer) {
-      return;
+  lifeTimeline.querySelectorAll(".task-schedule").forEach((label) => label.remove());
+  lifeTimeline.querySelectorAll(".task-item").forEach((task) => {
+    const links = linksByTaskId.get(task.dataset.taskId);
+
+    if (links) {
+      appendScheduleLabels(task, links);
     }
+  });
+}
 
-    const task = organiserState.tasks[link.taskId];
-    const block = document.createElement("div");
-    const title = document.createElement("span");
-    const notes = document.createElement("span");
-    const topHandle = document.createElement("span");
-    const bottomHandle = document.createElement("span");
+function createCalendarBlock(link) {
+  const task = organiserState.tasks[link.taskId];
+  const block = document.createElement("div");
+  const title = document.createElement("span");
+  const notes = document.createElement("span");
+  const topHandle = document.createElement("span");
+  const bottomHandle = document.createElement("span");
 
-    block.className = "calendar-block";
-    block.draggable = true;
-    block.dataset.linkId = link.id;
-    block.style.top = `${minutesToPercent(link.startMinute)}%`;
-    block.style.height = `${minutesToPercent(link.endMinute - link.startMinute)}%`;
-    block.classList.toggle("is-selected", link.id === selectedCalendarLinkId);
-    block.classList.toggle("is-complete", Boolean(task?.complete || (!task && link.completeSnapshot)));
+  block.className = "calendar-block";
+  block.draggable = true;
+  block.dataset.linkId = link.id;
+  block.style.top = `${minutesToPercent(link.startMinute)}%`;
+  block.style.height = `${minutesToPercent(link.endMinute - link.startMinute)}%`;
+  block.classList.toggle("is-selected", link.id === selectedCalendarLinkId);
+  block.classList.toggle("is-complete", Boolean(task?.complete || (!task && link.completeSnapshot)));
 
-    title.className = "calendar-block-title";
-    title.textContent = task?.title || link.title || "Untitled";
-    notes.className = "calendar-block-notes";
-    notes.textContent = task?.description || link.description || "";
-    topHandle.className = "calendar-resize-handle top";
-    bottomHandle.className = "calendar-resize-handle bottom";
+  title.className = "calendar-block-title";
+  title.textContent = task?.title || link.title || "Untitled";
+  notes.className = "calendar-block-notes";
+  notes.textContent = task?.description || link.description || "";
+  topHandle.className = "calendar-resize-handle top";
+  bottomHandle.className = "calendar-resize-handle bottom";
 
-    block.append(topHandle, title, notes, bottomHandle);
-    layer.append(block);
+  block.append(topHandle, title, notes, bottomHandle);
+
+  return block;
+}
+
+function renderCalendarBlocks() {
+  if (!timeline) {
+    return;
+  }
+
+  const layers = new Map();
+
+  timeline.querySelectorAll(".calendar-block").forEach((block) => block.remove());
+  timeline.querySelectorAll(".day").forEach((day) => {
+    layers.set(day.dataset.date, day.querySelector(".calendar-block-layer"));
   });
 
+  organiserState.hourlyLinks.forEach((link) => {
+    layers.get(link.date)?.append(createCalendarBlock(link));
+  });
+}
+
+function renderCalendarLinks() {
+  renderCalendarBlocks();
   renderTaskScheduleLabels();
 }
 
-function restoreSavedOrganiserState(savedState) {
+function applySavedState(savedState) {
   if (!savedState) {
     return;
   }
 
-  isRestoringState = true;
-  organiserState.hourlyLinks = Array.isArray(savedState.hourlyLinks)
-    ? savedState.hourlyLinks
+  const state = migrateLegacyState(savedState);
+
+  organiserState.periodById = state.periodById || {};
+  organiserState.tasks = state.tasks || {};
+  organiserState.hourlyLinks = Array.isArray(state.hourlyLinks)
+    ? state.hourlyLinks
     : [];
+  organiserState.periods = Object.keys(organiserState.periodById);
 
   const maxTaskId = Math.max(
     0,
-    ...Object.keys(savedState.tasks || {})
+    ...Object.keys(organiserState.tasks)
       .map(Number)
       .filter(Number.isFinite)
   );
@@ -1267,104 +1637,239 @@ function restoreSavedOrganiserState(savedState) {
   );
   nextTaskId = Math.max(nextTaskId, maxTaskId + 1);
   nextHourlyLinkId = Math.max(nextHourlyLinkId, maxHourlyLinkId + 1);
+}
 
-  organiserState.periods.forEach((periodId) => {
-    const currentPeriod = organiserState.periodById[periodId];
-    const savedPeriod = savedState.periodById?.[periodId];
-    const section = document.querySelector(`[data-period-id="${periodId}"]`);
-    const list = section?.querySelector(".task-list");
+// Keeps a contiguous window of index-addressed items mounted around the viewport,
+// growing/shrinking at either edge and compensating scrollTop so nothing jumps.
+class InfiniteScroller {
+  constructor({
+    scrollElement,
+    contentElement,
+    createItem,
+    destroyItem = () => {},
+    canRemove = () => true,
+    afterMount = () => {},
+    overscanScreens = 2,
+    keepScreens = 4,
+    minItems = 3,
+  }) {
+    Object.assign(this, {
+      scrollElement,
+      contentElement,
+      createItem,
+      destroyItem,
+      canRemove,
+      afterMount,
+      overscanScreens,
+      keepScreens,
+      minItems,
+    });
+    this.items = [];
+    this.frame = 0;
+    this.suspendEdgeShiftUntil = 0;
+    scrollElement.addEventListener("scroll", () => this.scheduleUpdate(), {
+      passive: true,
+    });
+    window.addEventListener("resize", () => this.scheduleUpdate());
+  }
 
-    if (!currentPeriod || !savedPeriod || !section || !list) {
+  get firstIndex() {
+    return this.items[0]?.index;
+  }
+
+  get lastIndex() {
+    return this.items[this.items.length - 1]?.index;
+  }
+
+  getElement(index) {
+    return this.items.find((item) => item.index === index)?.element || null;
+  }
+
+  scheduleUpdate() {
+    if (!this.frame) {
+      this.frame = requestAnimationFrame(() => {
+        this.frame = 0;
+        this.update();
+      });
+    }
+  }
+
+  // Avoids scrollTop compensation (which cancels smooth scrolling) for a while.
+  suspendEdgeShift(ms) {
+    this.suspendEdgeShiftUntil = performance.now() + ms;
+    setTimeout(() => this.scheduleUpdate(), ms + 20);
+  }
+
+  appendItem(index) {
+    const item = { index, element: this.createItem(index) };
+    this.contentElement.append(item.element);
+    this.items.push(item);
+    return item;
+  }
+
+  prependItem(index) {
+    const item = { index, element: this.createItem(index) };
+    this.contentElement.insertBefore(item.element, this.items[0]?.element || null);
+    this.items.unshift(item);
+    return item;
+  }
+
+  removeItem(item) {
+    this.destroyItem(item);
+    item.element.remove();
+  }
+
+  resetAround(index, before = 1, after = 1) {
+    this.items.forEach((item) => this.removeItem(item));
+    this.items = [];
+    for (let current = index - before; current <= index + after; current += 1) {
+      this.appendItem(current);
+    }
+    this.afterMount(this.items.slice());
+  }
+
+  update() {
+    const scroller = this.scrollElement;
+    const viewport = scroller.clientHeight;
+
+    if (!viewport || this.items.length === 0) {
       return;
     }
 
-    currentPeriod.collapsed = Boolean(savedPeriod.collapsed);
-    section.classList.toggle("is-collapsed", currentPeriod.collapsed);
-    section
-      .querySelector(".period-heading")
-      ?.setAttribute("aria-expanded", String(!currentPeriod.collapsed));
+    const overscan = viewport * this.overscanScreens;
+    const keep = viewport * this.keepScreens;
+    const allowEdgeShift = performance.now() >= this.suspendEdgeShiftUntil;
+    const added = [];
+    let guard = 0;
 
-    list.innerHTML = "";
-    (savedPeriod.taskIds || []).forEach((taskId) => {
-      const savedTask = savedState.tasks?.[taskId];
+    while (
+      scroller.scrollHeight - scroller.scrollTop - viewport < overscan &&
+      guard < 50
+    ) {
+      added.push(this.appendItem(this.lastIndex + 1));
+      guard += 1;
+    }
 
-      if (!savedTask) {
-        return;
+    guard = 0;
+    while (allowEdgeShift && scroller.scrollTop < overscan && guard < 50) {
+      const heightBefore = scroller.scrollHeight;
+      added.push(this.prependItem(this.firstIndex - 1));
+      scroller.scrollTop += scroller.scrollHeight - heightBefore;
+      guard += 1;
+    }
+
+    const containerTop = scroller.getBoundingClientRect().top;
+
+    while (allowEdgeShift && this.items.length > this.minItems) {
+      const first = this.items[0];
+      const bottom = first.element.getBoundingClientRect().bottom - containerTop;
+
+      if (bottom >= -keep || !this.canRemove(first)) {
+        break;
       }
 
-      const task = createTaskItem({
-        id: savedTask.id,
-        title: savedTask.title,
-        description: savedTask.description,
-        depth: savedTask.depth,
-      });
+      const heightBefore = scroller.scrollHeight;
+      this.items.shift();
+      this.removeItem(first);
+      scroller.scrollTop -= heightBefore - scroller.scrollHeight;
+    }
 
-      task.classList.remove("is-draft-empty");
-      task.classList.toggle("is-complete", Boolean(savedTask.complete));
-      task.classList.toggle("is-group-collapsed", Boolean(savedTask.groupCollapsed));
-      list.append(task);
-      syncTaskType(task);
-      linkifyTask(task);
-    });
-  });
+    while (this.items.length > this.minItems) {
+      const last = this.items[this.items.length - 1];
+      const top = last.element.getBoundingClientRect().top - containerTop;
 
-  document.querySelectorAll(".task-item.is-group").forEach(updateGroupVisibility);
-  isRestoringState = false;
-  syncStateFromDom();
-}
+      if (top <= viewport + keep || !this.canRemove(last)) {
+        break;
+      }
 
-function renderLifeTimeline() {
-  if (!lifeTimeline) {
-    return;
-  }
+      this.items.pop();
+      this.removeItem(last);
+    }
 
-  nextPeriodId = 1;
-  organiserState.periods = [];
-  organiserState.periodById = {};
-  organiserState.tasks = {};
-
-  const sections = [
-    { label: "2026", type: "year" },
-    { label: "Q3 2026", type: "quarter" },
-    { label: "Jul 2026", type: "month" },
-  ];
-
-  for (let weekStartDay = 6; weekStartDay <= 13; weekStartDay += 7) {
-    const weekStart = new Date(2026, 6, weekStartDay);
-    const weekEnd = new Date(2026, 6, weekStartDay + 6);
-    sections.push({
-      label: formatWeekHeading(weekStart, weekEnd),
-      type: "week",
-    });
-
-    for (let day = weekStartDay; day <= weekStartDay + 6; day += 1) {
-      const date = new Date(2026, 6, day);
-      sections.push({
-        label: formatShortDay(date),
-        type: "day",
-        date,
-      });
+    if (added.length > 0) {
+      this.afterMount(added);
     }
   }
-
-  lifeTimeline.innerHTML = "";
-  sections.forEach((section) => {
-    lifeTimeline.append(createPeriodSection(section));
-  });
 }
 
-function renderDays() {
-  if (!timeline) {
-    return;
-  }
+const nowMarker = document.createElement("div");
+const nowLabel = document.createElement("span");
+nowMarker.className = "now-marker";
+nowMarker.setAttribute("aria-live", "polite");
+nowLabel.className = "now-label";
+nowMarker.append(nowLabel);
 
-  const today = new Date();
-  timeline.querySelectorAll(".day").forEach((day) => day.remove());
+function getMountedNowMarker() {
+  return nowMarker.isConnected ? nowMarker : null;
+}
 
-  for (let offset = -2; offset <= 2; offset += 1) {
-    timeline.append(createDay(getDateOffset(today, offset), offset));
+function placeNowMarker() {
+  const hours = timeline?.querySelector(
+    `.day[data-date="${getDateKey(new Date())}"] .day-hours`
+  );
+
+  if (!hours) {
+    nowMarker.remove();
+  } else if (nowMarker.parentElement !== hours) {
+    hours.append(nowMarker);
   }
 }
+
+function elementContainsDraggedContent(element) {
+  if (draggedTaskBlock.some((task) => element.contains(task))) {
+    return true;
+  }
+
+  if (calendarCreate && element.dataset.date === calendarCreate.date) {
+    return true;
+  }
+
+  const activeLinkId = calendarDrag?.linkId || draggedCalendarLinkId;
+  if (!activeLinkId) {
+    return false;
+  }
+
+  const link = organiserState.hourlyLinks.find((item) => item.id === activeLinkId);
+  const date = element.dataset.date;
+  return Boolean(date) && (date === link?.date || date === calendarDrag?.date);
+}
+
+const leftScroller = lifeTimeline
+  ? new InfiniteScroller({
+      scrollElement: lifeTimeline.parentElement,
+      contentElement: lifeTimeline,
+      createItem: createWeekChunk,
+      destroyItem(item) {
+        item.element
+          .querySelectorAll(".period-section")
+          .forEach((section) => syncPeriodSection(section));
+        scheduleStateSave();
+      },
+      canRemove(item) {
+        return (
+          !item.element.contains(document.activeElement) &&
+          !elementContainsDraggedContent(item.element)
+        );
+      },
+      minItems: 2,
+    })
+  : null;
+
+const rightScroller = timeline
+  ? new InfiniteScroller({
+      scrollElement: timeline,
+      contentElement: timeline,
+      createItem: createDay,
+      canRemove(item) {
+        return !elementContainsDraggedContent(item.element);
+      },
+      afterMount() {
+        placeNowMarker();
+        updateDayHeaderHeightVariable();
+        updateNowJumpButton();
+      },
+    })
+  : null;
 
 function updateDayHeaderHeightVariable() {
   const dayHeader = document.querySelector(".day-header");
@@ -1375,24 +1880,16 @@ function updateDayHeaderHeightVariable() {
 }
 
 function updateNowPosition() {
-  const nowMarker = document.querySelector(".now-marker");
-
-  if (nowMarker) {
-    nowMarker.style.top = `${getDayProgress(new Date())}%`;
-  }
+  nowMarker.style.top = `${getDayProgress(new Date())}%`;
 }
 
 function updateNowLabel() {
-  const nowLabel = document.querySelector(".now-label");
-
-  if (nowLabel) {
-    const now = new Date();
-    nowLabel.innerHTML = formatClassicTime(now, now.getSeconds() % 2 === 0);
-  }
+  const now = new Date();
+  nowLabel.innerHTML = formatClassicTime(now, now.getSeconds() % 2 === 0);
 }
 
 function updateCurrentPeriodTime() {
-  const currentPeriodTime = document.querySelector(".period-current-time");
+  const currentPeriodTime = lifeTimeline?.querySelector(".period-current-time");
 
   if (currentPeriodTime) {
     const now = new Date();
@@ -1403,122 +1900,175 @@ function updateCurrentPeriodTime() {
   }
 }
 
+let currentDateKey = getDateKey(new Date());
+
+// Moves "today" styling, markers and the now line across midnight.
+function refreshToday() {
+  const todayKey = getDateKey(new Date());
+
+  if (todayKey === currentDateKey) {
+    return;
+  }
+
+  currentDateKey = todayKey;
+  lifeTimeline
+    ?.querySelectorAll(".period-day")
+    .forEach((section) => applyDayPeriodStatus(section, todayKey));
+  timeline
+    ?.querySelectorAll(".day")
+    .forEach((day) => applyTimelineDayStatus(day, todayKey));
+  placeNowMarker();
+}
+
 function updateNow() {
+  refreshToday();
   updateNowPosition();
   updateNowLabel();
   updateCurrentPeriodTime();
 }
 
 function positionLifeTimelineAtToday() {
-  const currentPeriod = document.querySelector(".current-period-day");
+  if (!lifeTimeline || !leftScroller) {
+    return;
+  }
 
-  if (!lifeTimeline || !currentPeriod) {
+  let currentPeriod = lifeTimeline.querySelector(".current-period-day");
+
+  if (!currentPeriod) {
+    leftScroller.resetAround(getWeekIndex(new Date()));
+    currentPeriod = lifeTimeline.querySelector(".current-period-day");
+  }
+
+  if (!currentPeriod) {
     return;
   }
 
   lifeTimeline.parentElement.scrollTop +=
     currentPeriod.getBoundingClientRect().top -
     lifeTimeline.parentElement.getBoundingClientRect().top;
+  leftScroller.update();
+}
+
+function applyDayMetadata(day) {
+  const date = parseDateKey(day.dataset.date);
+  const daylightBar = day.querySelector(".daylight-bar");
+  const temperatureBar = day.querySelector(".temperature-bar");
+  const weatherBar = day.querySelector(".weather-bar");
+
+  if (daylightBar) {
+    const events = getSunTimes(date, BRISBANE.latitude, BRISBANE.longitude);
+    daylightBar.style.background = buildDaylightGradient(events);
+  }
+
+  if (temperatureBar) {
+    temperatureBar.style.background = buildTemperatureGradient();
+  }
+
+  if (weatherBar) {
+    weatherBar.style.background = buildWeatherGradient();
+  }
 }
 
 function calibrateDayMetadata() {
-  document.querySelectorAll(".day").forEach((day) => {
-    const offset = Number(day.dataset.dayOffset || 0);
-    const date = getDateOffset(new Date(), offset);
-    const daylightBar = day.querySelector(".daylight-bar");
-    const temperatureBar = day.querySelector(".temperature-bar");
-    const weatherBar = day.querySelector(".weather-bar");
+  timeline?.querySelectorAll(".day").forEach(applyDayMetadata);
+}
 
-    if (daylightBar) {
-      const events = getSunTimes(date, BRISBANE.latitude, BRISBANE.longitude);
-      daylightBar.style.background = buildDaylightGradient(events);
-    }
+function applyMetadataVisibility(day) {
+  const metadata = day.querySelector(".day-metadata");
+  let hasVisibleMetadata = false;
+  let visibleMetadataCount = 0;
 
-    if (temperatureBar) {
-      temperatureBar.style.background = buildTemperatureGradient();
-    }
+  if (!metadata) {
+    return;
+  }
 
-    if (weatherBar) {
-      weatherBar.style.background = buildWeatherGradient();
+  metadataToggles.forEach((toggle) => {
+    const bar = metadata.querySelector(
+      metadataBars[toggle.dataset.metadataToggle]
+    );
+
+    if (bar) {
+      bar.hidden = !toggle.checked;
+      hasVisibleMetadata = hasVisibleMetadata || toggle.checked;
+      visibleMetadataCount += toggle.checked ? 1 : 0;
     }
   });
+
+  metadata.classList.toggle("has-metadata", hasVisibleMetadata);
+
+  const metadataWidth = visibleMetadataCount * 3 + (hasVisibleMetadata ? 1 : 0);
+  day.style.setProperty("--metadata-header-offset", `${metadataWidth + 2}px`);
 }
 
 function updateMetadataVisibility() {
-  document.querySelectorAll(".day-metadata").forEach((metadata) => {
-    let hasVisibleMetadata = false;
-    let visibleMetadataCount = 0;
-    const day = metadata.closest(".day");
-
-    metadataToggles.forEach((toggle) => {
-      const bar = metadata.querySelector(
-        metadataBars[toggle.dataset.metadataToggle]
-      );
-
-      if (bar) {
-        bar.hidden = !toggle.checked;
-        hasVisibleMetadata = hasVisibleMetadata || toggle.checked;
-        visibleMetadataCount += toggle.checked ? 1 : 0;
-      }
-    });
-
-    metadata.classList.toggle("has-metadata", hasVisibleMetadata);
-
-    if (day) {
-      const metadataWidth = visibleMetadataCount * 3 + (hasVisibleMetadata ? 1 : 0);
-      day.style.setProperty("--metadata-header-offset", `${metadataWidth + 2}px`);
-    }
-  });
+  timeline?.querySelectorAll(".day").forEach(applyMetadataVisibility);
 }
 
 function positionTimelineAtCurrentTime() {
   positionNowMarkerAt("top");
 }
 
-function positionNowMarkerAt(anchor) {
-  const nowMarker = document.querySelector(".now-marker");
-
-  if (!timeline || !nowMarker) {
-    return;
-  }
-
+function getNowMarkerScrollTop(anchor) {
   const timelineTop = timeline.getBoundingClientRect().top;
   const markerTop = nowMarker.getBoundingClientRect().top;
   const targetTop =
     anchor === "bottom" ? timeline.clientHeight * 0.7 : timeline.clientHeight * 0.3;
 
-  timeline.scrollTop += markerTop - timelineTop - targetTop;
+  return timeline.scrollTop + markerTop - timelineTop - targetTop;
+}
+
+function positionNowMarkerAt(anchor) {
+  if (!timeline || !rightScroller) {
+    return;
+  }
+
+  if (!getMountedNowMarker()) {
+    rightScroller.resetAround(getDayNumber(new Date()));
+  }
+
+  if (!getMountedNowMarker()) {
+    return;
+  }
+
+  timeline.scrollTop = getNowMarkerScrollTop(anchor);
+  rightScroller.update();
 }
 
 function smoothlyPositionNowMarker(anchor) {
-  const nowMarker = document.querySelector(".now-marker");
-
-  if (!timeline || !nowMarker) {
+  if (!timeline || !rightScroller) {
     return;
   }
 
-  const timelineTop = timeline.getBoundingClientRect().top;
-  const markerTop = nowMarker.getBoundingClientRect().top;
-  const targetTop =
-    anchor === "bottom" ? timeline.clientHeight * 0.7 : timeline.clientHeight * 0.3;
+  if (!getMountedNowMarker()) {
+    positionNowMarkerAt(anchor);
+    updateNowJumpButton();
+    return;
+  }
 
+  rightScroller.suspendEdgeShift(900);
   timeline.scrollTo({
-    top: timeline.scrollTop + markerTop - timelineTop - targetTop,
+    top: getNowMarkerScrollTop(anchor),
     behavior: "smooth",
   });
 }
 
 function updateNowJumpButton() {
-  const nowMarker = document.querySelector(".now-marker");
-
-  if (!timeline || !nowJumpButton || !nowMarker) {
+  if (!timeline || !nowJumpButton || !rightScroller) {
     return;
   }
 
-  const timelineRect = timeline.getBoundingClientRect();
-  const markerRect = nowMarker.getBoundingClientRect();
-  const isAbove = markerRect.top < timelineRect.top;
-  const isBelow = markerRect.top > timelineRect.bottom;
+  let isAbove;
+  let isBelow;
+
+  if (getMountedNowMarker()) {
+    const timelineRect = timeline.getBoundingClientRect();
+    const markerRect = nowMarker.getBoundingClientRect();
+    isAbove = markerRect.top < timelineRect.top;
+    isBelow = markerRect.top > timelineRect.bottom;
+  } else {
+    isAbove = getDayNumber(new Date()) < rightScroller.firstIndex;
+    isBelow = !isAbove;
+  }
 
   nowJumpButton.hidden = false;
   nowJumpButton.classList.toggle("is-visible", isAbove || isBelow);
@@ -1660,6 +2210,18 @@ if (timeline) {
     if (!block) {
       selectedCalendarLinkId = null;
       renderCalendarLinks();
+
+      const dayHours = event.target.closest(".day-hours");
+      if (dayHours && event.button === 0) {
+        event.preventDefault();
+        const anchorMinute = getCalendarPositionFromEvent(event, dayHours);
+        calendarCreate = {
+          date: dayHours.closest(".day").dataset.date,
+          anchorMinute,
+          startMinute: anchorMinute,
+          endMinute: anchorMinute,
+        };
+      }
       return;
     }
 
@@ -1690,6 +2252,28 @@ if (timeline) {
 }
 
 document.addEventListener("mousemove", (event) => {
+  if (calendarCreate) {
+    const dayHours = timeline?.querySelector(
+      `.day[data-date="${calendarCreate.date}"] .day-hours`
+    );
+
+    if (dayHours) {
+      const currentMinute = getCalendarPositionFromEvent(event, dayHours);
+      calendarCreate.startMinute = Math.min(calendarCreate.anchorMinute, currentMinute);
+      calendarCreate.endMinute = Math.max(calendarCreate.anchorMinute, currentMinute);
+      if (calendarCreate.endMinute > calendarCreate.startMinute) {
+        showCalendarPreview(
+          dayHours,
+          calendarCreate.startMinute,
+          calendarCreate.endMinute - calendarCreate.startMinute
+        );
+      } else {
+        hideCalendarPreview();
+      }
+    }
+    return;
+  }
+
   if (!calendarDrag) {
     return;
   }
@@ -1739,6 +2323,18 @@ document.addEventListener("mousemove", (event) => {
 });
 
 document.addEventListener("mouseup", () => {
+  if (calendarCreate) {
+    const { date, startMinute, endMinute } = calendarCreate;
+
+    calendarCreate = null;
+    hideCalendarPreview();
+    if (endMinute > startMinute) {
+      const taskId = addUntitledTaskToDay(date);
+      selectedCalendarLinkId = linkTaskToHour(taskId, { date, startMinute, endMinute }).id;
+      renderCalendarLinks();
+    }
+  }
+
   if (calendarDrag) {
     calendarDrag = null;
     scheduleStateSave();
@@ -1803,11 +2399,7 @@ if (lifeTimeline) {
     const moveToday = event.target.closest(".task-move-today");
     if (moveToday) {
       const task = moveToday.closest(".task-item");
-      const todayList = getTodayTaskList();
-      if (todayList) {
-        getTaskBlock(task).forEach((item) => todayList.append(item));
-        syncStateFromDom();
-      }
+      moveTaskBlockToToday(task);
       return;
     }
 
@@ -2055,13 +2647,11 @@ document.addEventListener("click", () => {
   }
 });
 
-renderLifeTimeline();
-restoreSavedOrganiserState(savedOrganiserState);
-renderDays();
+applySavedState(savedOrganiserState);
+leftScroller?.resetAround(getWeekIndex(new Date()));
+rightScroller?.resetAround(getDayNumber(new Date()));
 syncStateFromDom();
 updateDayHeaderHeightVariable();
-calibrateDayMetadata();
-updateMetadataVisibility();
 updateNow();
 requestAnimationFrame(() => {
   positionLifeTimelineAtToday();
@@ -2088,6 +2678,7 @@ window.addEventListener("load", () => {
 window.addEventListener("resize", updateDayHeaderHeightVariable);
 setInterval(updateNowPosition, 10000);
 setInterval(updateNowLabel, 1000);
+setInterval(refreshToday, 1000);
 setInterval(updateCurrentPeriodTime, 1000);
 setInterval(updateNowJumpButton, 1000);
 setInterval(calibrateDayMetadata, 1000 * 60 * 60);

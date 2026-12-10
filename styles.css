@@ -22,6 +22,7 @@ body {
   padding: 10px;
   box-sizing: border-box;
   overflow: auto;
+  overflow-anchor: none;
   scrollbar-color: #080808 #222222;
   scrollbar-width: thin;
 }
@@ -268,7 +269,8 @@ body {
   min-height: 0;
 }
 
-.period-section + .period-section {
+.period-section + .period-section,
+.week-chunk + .week-chunk > .period-section:first-child {
   border-top: 1px solid #222222;
 }
 
@@ -565,6 +567,7 @@ body {
   height: 30px;
   margin-left: auto;
   margin-right: 6px;
+  margin-bottom: -30px;
   padding: 4px;
   border: 1px solid #222222;
   border-radius: 6px;
@@ -582,12 +585,10 @@ body {
 
 .now-jump-button.is-above {
   top: calc(var(--day-header-height, 14px) + 6px);
-  margin-bottom: -30px;
 }
 
 .now-jump-button.is-below {
   top: calc(100% - 36px);
-  margin-bottom: -30px;
 }
 
 .now-jump-button::before {
