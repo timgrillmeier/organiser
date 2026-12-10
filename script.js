@@ -1,5 +1,8 @@
 const timeline = document.querySelector("#timeline");
 const lifeTimeline = document.querySelector("#life-timeline");
+const leftColumn = lifeTimeline?.parentElement || null;
+const stickyStack = document.querySelector("[data-sticky-stack]");
+const stickyToggles = document.querySelectorAll("[data-sticky-toggle]");
 const menuButton = document.querySelector(".menu-button");
 const metadataMenu = document.querySelector(".metadata-menu");
 const metadataToggles = document.querySelectorAll("[data-metadata-toggle]");
@@ -492,12 +495,19 @@ function describePeriod(periodId) {
   const value = periodId.slice(separator + 1);
 
   if (type === "year") {
-    return { id: periodId, type, label: value, date: null };
+    return { id: periodId, type, label: value, date: null, anchorKey: `${value}-01-01` };
   }
 
   if (type === "quarter") {
     const [year, quarter] = value.split("-");
-    return { id: periodId, type, label: `${quarter} ${year}`, date: null };
+    const month = String((Number(quarter.slice(1)) - 1) * 3 + 1).padStart(2, "0");
+    return {
+      id: periodId,
+      type,
+      label: `${quarter} ${year}`,
+      date: null,
+      anchorKey: `${year}-${month}-01`,
+    };
   }
 
   if (type === "month") {
@@ -507,6 +517,7 @@ function describePeriod(periodId) {
       type,
       label: `${monthNames[month - 1]} ${year}`,
       date: null,
+      anchorKey: `${value}-01`,
     };
   }
 
@@ -517,6 +528,7 @@ function describePeriod(periodId) {
       type,
       label: formatWeekHeading(start, getDateOffset(start, 6)),
       date: null,
+      anchorKey: value,
     };
   }
 
@@ -528,6 +540,7 @@ function describePeriod(periodId) {
       label: formatShortDay(date),
       date: date.toISOString(),
       dateKey: value,
+      anchorKey: value,
     };
   }
 
@@ -761,38 +774,69 @@ function applyDayPeriodStatus(section, todayKey) {
   }
 }
 
+function createPeriodHeading(label, isExpanded = true) {
+  const heading = document.createElement("div");
+  const title = document.createElement("span");
+
+  heading.className = "period-heading";
+  heading.setAttribute("role", "button");
+  heading.setAttribute("tabindex", "0");
+  heading.setAttribute("aria-expanded", String(isExpanded));
+  title.className = "period-title";
+  title.textContent = label;
+  heading.append(title);
+
+  return heading;
+}
+
+function createPeriodBody(label, taskIds) {
+  const body = document.createElement("div");
+  const taskList = document.createElement("div");
+
+  body.className = "period-body";
+  taskList.className = "task-list";
+  taskList.setAttribute("aria-label", `${label} tasks`);
+  body.append(taskList);
+  populateTaskList(taskList, taskIds);
+
+  return body;
+}
+
+function createBodyPlaceholder(height) {
+  const placeholder = document.createElement("div");
+
+  placeholder.className = "period-body-placeholder";
+  placeholder.style.height = `${height}px`;
+
+  return placeholder;
+}
+
 function createPeriodSection(periodId, todayKey) {
   const descriptor = describePeriod(periodId);
   const record = organiserState.periodById[periodId];
   const section = document.createElement("section");
-  const heading = document.createElement("div");
-  const title = document.createElement("span");
-  const body = document.createElement("div");
-  const taskList = document.createElement("div");
   const isCollapsed = Boolean(record?.collapsed);
 
   section.className = `period-section period-${descriptor.type}`;
   section.dataset.periodId = periodId;
+  section.dataset.periodType = descriptor.type;
+  section.dataset.anchorDate = descriptor.anchorKey;
   if (descriptor.dateKey) {
     section.dataset.date = descriptor.date;
     section.dataset.dateKey = descriptor.dateKey;
   }
   section.classList.toggle("is-collapsed", isCollapsed);
-  heading.className = "period-heading";
-  heading.setAttribute("role", "button");
-  heading.setAttribute("tabindex", "0");
-  heading.setAttribute("aria-expanded", String(!isCollapsed));
-  title.className = "period-title";
-  title.textContent = descriptor.label;
-  body.className = "period-body";
-  taskList.className = "task-list";
-  taskList.setAttribute("aria-label", `${descriptor.label} tasks`);
-
-  heading.append(title);
-  body.append(taskList);
-  section.append(heading, body);
+  section.append(createPeriodHeading(descriptor.label, !isCollapsed));
   applyDayPeriodStatus(section, todayKey);
-  populateTaskList(taskList, record?.taskIds || []);
+
+  // While a sticky heading is expanded it owns the period's task list.
+  const stickyBody = getStickyHostBody(periodId);
+  if (stickyBody) {
+    section.classList.add("is-body-borrowed");
+    section.append(createBodyPlaceholder(isCollapsed ? 0 : stickyBody.offsetHeight));
+  } else {
+    section.append(createPeriodBody(descriptor.label, record?.taskIds || []));
+  }
 
   return section;
 }
@@ -858,6 +902,17 @@ function createWeekChunk(weekIndex) {
   return chunk;
 }
 
+// Stuck headings expand in place; headings in the list collapse their section.
+function togglePeriodHeading(heading) {
+  const stickyEntry = heading.closest(".sticky-entry");
+
+  if (stickyEntry) {
+    toggleStickyPeriod(stickyEntry.dataset.periodId);
+  } else {
+    togglePeriodSection(heading.closest(".period-section"));
+  }
+}
+
 function togglePeriodSection(section) {
   const heading = section.querySelector(".period-heading");
   const isCollapsed = section.classList.toggle("is-collapsed");
@@ -868,6 +923,7 @@ function togglePeriodSection(section) {
 
   syncPeriodSection(section);
   scheduleStateSave();
+  scheduleStickyUpdate();
 }
 
 function createTaskItem({ id = null, title = "", description = "", depth = 0 } = {}) {
@@ -1014,7 +1070,7 @@ function syncStateFromDom() {
   const seenTaskIds = new Set();
   const mountedPeriodIds = new Set();
 
-  lifeTimeline?.querySelectorAll(".period-section").forEach((section) => {
+  leftColumn?.querySelectorAll(".period-section:not(.is-body-borrowed)").forEach((section) => {
     mountedPeriodIds.add(section.dataset.periodId);
     syncPeriodSection(section, seenTaskIds);
   });
@@ -1028,6 +1084,7 @@ function syncStateFromDom() {
   organiserState.periods = Object.keys(organiserState.periodById);
   renderCalendarLinks();
   scheduleStateSave();
+  scheduleStickyUpdate();
 }
 
 function syncTaskType(task) {
@@ -1319,13 +1376,15 @@ function moveTaskNearActiveTier(task) {
 }
 
 function getTodayTaskList() {
-  return lifeTimeline?.querySelector(".current-period-day .task-list") || null;
+  return leftColumn?.querySelector(".current-period-day .task-list") || null;
 }
 
 // Works whether or not the day's task group is currently mounted.
 function addUntitledTaskToDay(dateKey) {
   const periodId = `day-${dateKey}`;
-  const list = lifeTimeline?.querySelector(`[data-period-id="${periodId}"] .task-list`);
+  const list = leftColumn?.querySelector(
+    `.period-section[data-period-id="${periodId}"] .task-list`
+  );
 
   if (list) {
     const task = createTaskItem({ title: "Untitled" });
@@ -1550,8 +1609,8 @@ function renderTaskScheduleLabels() {
 
   const linksByTaskId = getLinksByTaskId();
 
-  lifeTimeline.querySelectorAll(".task-schedule").forEach((label) => label.remove());
-  lifeTimeline.querySelectorAll(".task-item").forEach((task) => {
+  leftColumn.querySelectorAll(".task-schedule").forEach((label) => label.remove());
+  leftColumn.querySelectorAll(".task-item").forEach((task) => {
     const links = linksByTaskId.get(task.dataset.taskId);
 
     if (links) {
@@ -1842,7 +1901,7 @@ const leftScroller = lifeTimeline
       createItem: createWeekChunk,
       destroyItem(item) {
         item.element
-          .querySelectorAll(".period-section")
+          .querySelectorAll(".period-section:not(.is-body-borrowed)")
           .forEach((section) => syncPeriodSection(section));
         scheduleStateSave();
       },
@@ -1855,6 +1914,7 @@ const leftScroller = lifeTimeline
       minItems: 2,
       afterMount() {
         updateTodayJumpButton();
+        scheduleStickyUpdate();
       },
     })
   : null;
@@ -1874,6 +1934,248 @@ const rightScroller = timeline
     })
   : null;
 
+const STICKY_STORAGE_KEY = "organiser-sticky-groups";
+const periodTypeOrder = ["year", "quarter", "month", "week", "day"];
+const expandedStickyPeriods = new Set();
+let stickyFrame = 0;
+
+function loadStickyPreferences() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(STICKY_STORAGE_KEY));
+
+    if (Array.isArray(saved)) {
+      stickyToggles.forEach((toggle) => {
+        toggle.checked = saved.includes(toggle.dataset.stickyToggle);
+      });
+    }
+  } catch {
+    // Keep the defaults from the markup.
+  }
+}
+
+function getStickyTypes() {
+  const enabled = new Set(
+    Array.from(stickyToggles)
+      .filter((toggle) => toggle.checked)
+      .map((toggle) => toggle.dataset.stickyToggle)
+  );
+
+  return periodTypeOrder.filter((type) => enabled.has(type));
+}
+
+// Weeks span every heading type (month headings sit mid-week); other types only
+// apply to sections at their own level or finer.
+function stickyTypeAppliesTo(type, sectionType) {
+  return (
+    type === "week" ||
+    periodTypeOrder.indexOf(sectionType) >= periodTypeOrder.indexOf(type)
+  );
+}
+
+function getStickyEntry(periodId) {
+  return stickyStack?.querySelector(`.sticky-entry[data-period-id="${periodId}"]`) || null;
+}
+
+function getStickyHostBody(periodId) {
+  return getStickyEntry(periodId)?.querySelector(".sticky-host .period-body") || null;
+}
+
+function getInFlowSection(periodId) {
+  return lifeTimeline?.querySelector(`.period-section[data-period-id="${periodId}"]`) || null;
+}
+
+function createStickyEntry(periodId) {
+  const descriptor = describePeriod(periodId);
+  const entry = document.createElement("div");
+
+  entry.className = `sticky-entry sticky-${descriptor.type}`;
+  entry.dataset.periodId = periodId;
+  entry.dataset.periodType = descriptor.type;
+  if (descriptor.dateKey) {
+    entry.dataset.dateKey = descriptor.dateKey;
+  }
+  entry.append(createPeriodHeading(descriptor.label, false));
+  applyDayPeriodStatus(entry, currentDateKey);
+
+  return entry;
+}
+
+// Keeps the first visible section in place while the layout above it changes.
+function preserveLeftScroll(mutate, excludePeriodId = null) {
+  const viewTop = leftColumn.getBoundingClientRect().top;
+  const anchor = Array.from(lifeTimeline.querySelectorAll(".period-section")).find(
+    (section) =>
+      section.dataset.periodId !== excludePeriodId &&
+      section.getBoundingClientRect().top >= viewTop
+  );
+  const before = anchor?.getBoundingClientRect().top;
+
+  mutate();
+  if (anchor) {
+    leftColumn.scrollTop += anchor.getBoundingClientRect().top - before;
+  }
+}
+
+// Moves the period's task list into the sticky entry, leaving a same-height
+// placeholder so nothing in the scrolled view moves.
+function expandStickyPeriod(periodId) {
+  const entry = getStickyEntry(periodId);
+
+  if (!entry || expandedStickyPeriods.has(periodId)) {
+    return;
+  }
+
+  const descriptor = describePeriod(periodId);
+  const host = document.createElement("section");
+  const source = getInFlowSection(periodId);
+  const sourceBody = source?.querySelector(".period-body");
+
+  host.className = `period-section period-${descriptor.type} sticky-host`;
+  host.dataset.periodId = periodId;
+  if (descriptor.dateKey) {
+    host.classList.toggle("is-past-day", descriptor.dateKey < currentDateKey);
+  }
+
+  if (sourceBody) {
+    sourceBody.replaceWith(createBodyPlaceholder(sourceBody.offsetHeight));
+    source.classList.add("is-body-borrowed");
+    host.append(sourceBody);
+  } else {
+    host.append(
+      createPeriodBody(
+        descriptor.label,
+        organiserState.periodById[periodId]?.taskIds || []
+      )
+    );
+  }
+
+  entry.append(host);
+  entry.classList.add("is-expanded");
+  entry.querySelector(".period-heading").setAttribute("aria-expanded", "true");
+  expandedStickyPeriods.add(periodId);
+}
+
+function collapseStickyPeriod(periodId) {
+  const entry = getStickyEntry(periodId);
+  const host = entry?.querySelector(".sticky-host");
+  const body = host?.querySelector(".period-body");
+  const source = getInFlowSection(periodId);
+
+  expandedStickyPeriods.delete(periodId);
+  entry?.classList.remove("is-expanded");
+  entry?.querySelector(".period-heading")?.setAttribute("aria-expanded", "false");
+
+  if (!host || !body) {
+    host?.remove();
+    return;
+  }
+
+  if (source?.classList.contains("is-body-borrowed")) {
+    const isUnderStack = source
+      .querySelector(".period-heading")
+      .classList.contains("is-under-sticky");
+
+    preserveLeftScroll(() => {
+      source.querySelector(".period-body-placeholder")?.replaceWith(body);
+      source.classList.remove("is-body-borrowed");
+    }, isUnderStack ? periodId : null);
+  } else {
+    syncPeriodSection(host);
+    scheduleStateSave();
+  }
+
+  host.remove();
+}
+
+function toggleStickyPeriod(periodId) {
+  if (expandedStickyPeriods.has(periodId)) {
+    collapseStickyPeriod(periodId);
+  } else {
+    expandStickyPeriod(periodId);
+  }
+  updateStickyStack();
+  syncStateFromDom();
+}
+
+function scheduleStickyUpdate() {
+  if (!stickyFrame) {
+    stickyFrame = requestAnimationFrame(() => {
+      stickyFrame = 0;
+      updateStickyStack();
+    });
+  }
+}
+
+// Works out which heading of each sticky type has reached its slot, stacking
+// coarser types above finer ones, then renders them as overlay entries.
+function updateStickyStack(allowRelease = true) {
+  if (!stickyStack || !leftColumn || !lifeTimeline) {
+    return;
+  }
+
+  const types = getStickyTypes();
+  const viewTop = leftColumn.getBoundingClientRect().top;
+  const sections = Array.from(lifeTimeline.querySelectorAll(".period-section")).map(
+    (section) => {
+      const rect = section.getBoundingClientRect();
+      return { section, top: rect.top - viewTop, bottom: rect.bottom - viewTop };
+    }
+  );
+  const headingHeight =
+    sections[0]?.section.querySelector(".period-heading").offsetHeight || 42;
+  const stack = [];
+  const lines = {};
+  let line = 0;
+
+  types.forEach((type) => {
+    lines[type] = line;
+
+    const hit = sections.find((item) => item.top <= line && item.bottom > line);
+    if (!hit || !stickyTypeAppliesTo(type, hit.section.dataset.periodType)) {
+      return;
+    }
+
+    const periodId = getPeriodId(type, parseDateKey(hit.section.dataset.anchorDate));
+    const entry = getStickyEntry(periodId);
+    stack.push(periodId);
+    line += entry ? entry.offsetHeight : headingHeight;
+  });
+
+  const released = Array.from(expandedStickyPeriods).filter((id) => !stack.includes(id));
+  if (released.length > 0 && allowRelease) {
+    released.forEach(collapseStickyPeriod);
+    syncStateFromDom();
+    updateStickyStack(false);
+    return;
+  }
+
+  stack.forEach((periodId, index) => {
+    const entry = getStickyEntry(periodId) || createStickyEntry(periodId);
+
+    if (stickyStack.children[index] !== entry) {
+      stickyStack.insertBefore(entry, stickyStack.children[index] || null);
+    }
+  });
+  while (stickyStack.children.length > stack.length) {
+    stickyStack.lastElementChild.remove();
+  }
+
+  sections.forEach(({ section, top }) => {
+    const type = section.dataset.periodType;
+    section
+      .querySelector(".period-heading")
+      .classList.toggle("is-under-sticky", type in lines && top <= lines[type]);
+  });
+}
+
+function getStickyOffsetAbove(type) {
+  const typeIndex = periodTypeOrder.indexOf(type);
+
+  return Array.from(stickyStack?.children || [])
+    .filter((entry) => periodTypeOrder.indexOf(entry.dataset.periodType) < typeIndex)
+    .reduce((total, entry) => total + entry.offsetHeight, 0);
+}
+
 function updateNowPosition() {
   nowMarker.style.top = `${getDayProgress(new Date())}%`;
 }
@@ -1884,15 +2186,11 @@ function updateNowLabel() {
 }
 
 function updateCurrentPeriodTime() {
-  const currentPeriodTime = lifeTimeline?.querySelector(".period-current-time");
+  const now = new Date();
 
-  if (currentPeriodTime) {
-    const now = new Date();
-    currentPeriodTime.innerHTML = formatClassicTime(
-      now,
-      now.getSeconds() % 2 === 0
-    );
-  }
+  leftColumn?.querySelectorAll(".period-current-time").forEach((time) => {
+    time.innerHTML = formatClassicTime(now, now.getSeconds() % 2 === 0);
+  });
 }
 
 let currentDateKey = getDateKey(new Date());
@@ -1909,6 +2207,12 @@ function refreshToday() {
   lifeTimeline
     ?.querySelectorAll(".period-day")
     .forEach((section) => applyDayPeriodStatus(section, todayKey));
+  stickyStack?.querySelectorAll(".sticky-entry").forEach((entry) => {
+    applyDayPeriodStatus(entry, todayKey);
+    entry
+      .querySelector(".sticky-host")
+      ?.classList.toggle("is-past-day", Boolean(entry.dataset.dateKey) && entry.dataset.dateKey < todayKey);
+  });
   timeline
     ?.querySelectorAll(".day")
     .forEach((day) => applyTimelineDayStatus(day, todayKey));
@@ -1928,7 +2232,8 @@ function getTodaySectionScrollTop(section) {
   return (
     scroller.scrollTop +
     section.getBoundingClientRect().top -
-    scroller.getBoundingClientRect().top
+    scroller.getBoundingClientRect().top -
+    getStickyOffsetAbove("day")
   );
 }
 
@@ -1948,7 +2253,11 @@ function positionLifeTimelineAtToday() {
     return;
   }
 
+  // Second pass: the first scroll can change which coarser headings are stuck.
   lifeTimeline.parentElement.scrollTop = getTodaySectionScrollTop(currentPeriod);
+  updateStickyStack();
+  lifeTimeline.parentElement.scrollTop = getTodaySectionScrollTop(currentPeriod);
+  updateStickyStack();
   leftScroller.update();
 }
 
@@ -2203,6 +2512,18 @@ if (todayJumpButton) {
   });
 }
 
+if (leftColumn) {
+  leftColumn.addEventListener("scroll", scheduleStickyUpdate, { passive: true });
+  window.addEventListener("resize", scheduleStickyUpdate);
+}
+
+stickyToggles.forEach((toggle) => {
+  toggle.addEventListener("change", () => {
+    localStorage.setItem(STICKY_STORAGE_KEY, JSON.stringify(getStickyTypes()));
+    updateStickyStack();
+  });
+});
+
 if (timeline) {
   timeline.addEventListener("scroll", updateNowJumpButton);
 
@@ -2409,12 +2730,12 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-if (lifeTimeline) {
-  lifeTimeline.addEventListener("click", (event) => {
+if (leftColumn) {
+  leftColumn.addEventListener("click", (event) => {
     const heading = event.target.closest(".period-heading");
 
     if (heading) {
-      togglePeriodSection(heading.closest(".period-section"));
+      togglePeriodHeading(heading);
       return;
     }
 
@@ -2461,12 +2782,12 @@ if (lifeTimeline) {
     }
   });
 
-  lifeTimeline.addEventListener("keydown", (event) => {
+  leftColumn.addEventListener("keydown", (event) => {
     const heading = event.target.closest(".period-heading");
 
     if (heading && (event.key === "Enter" || event.key === " ")) {
       event.preventDefault();
-      togglePeriodSection(heading.closest(".period-section"));
+      togglePeriodHeading(heading);
       return;
     }
 
@@ -2547,7 +2868,7 @@ if (lifeTimeline) {
 
   });
 
-  lifeTimeline.addEventListener("input", (event) => {
+  leftColumn.addEventListener("input", (event) => {
     const task = event.target.closest(".task-item");
 
     if (!task) {
@@ -2565,7 +2886,7 @@ if (lifeTimeline) {
     syncStateFromDom();
   });
 
-  lifeTimeline.addEventListener("mousedown", (event) => {
+  leftColumn.addEventListener("mousedown", (event) => {
     const link = event.target.closest(".task-title a, .task-description a");
 
     if (link) {
@@ -2574,7 +2895,7 @@ if (lifeTimeline) {
     }
   });
 
-  lifeTimeline.addEventListener("focusin", (event) => {
+  leftColumn.addEventListener("focusin", (event) => {
     const editable = event.target.closest(".task-title, .task-description");
 
     if (editable) {
@@ -2582,7 +2903,7 @@ if (lifeTimeline) {
     }
   });
 
-  lifeTimeline.addEventListener("focusout", (event) => {
+  leftColumn.addEventListener("focusout", (event) => {
     const task = event.target.closest(".task-item");
     const editable = event.target.closest(".task-title, .task-description");
 
@@ -2596,7 +2917,7 @@ if (lifeTimeline) {
     }
   });
 
-  lifeTimeline.addEventListener("paste", (event) => {
+  leftColumn.addEventListener("paste", (event) => {
     const editable = event.target.closest(".task-title, .task-description");
 
     if (editable) {
@@ -2607,7 +2928,7 @@ if (lifeTimeline) {
     }
   });
 
-  lifeTimeline.addEventListener("dragstart", (event) => {
+  leftColumn.addEventListener("dragstart", (event) => {
     const task = event.target.closest(".task-item");
 
     if (!task) {
@@ -2620,7 +2941,7 @@ if (lifeTimeline) {
     event.dataTransfer.setData("text/plain", task.dataset.taskId);
   });
 
-  lifeTimeline.addEventListener("dragover", (event) => {
+  leftColumn.addEventListener("dragover", (event) => {
     const targetTask = event.target.closest(".task-item");
     const targetList = event.target.closest(".task-list");
 
@@ -2644,7 +2965,7 @@ if (lifeTimeline) {
     }
   });
 
-  lifeTimeline.addEventListener("drop", (event) => {
+  leftColumn.addEventListener("drop", (event) => {
     const targetTask = event.target.closest(".task-item");
     const targetList = event.target.closest(".task-list");
 
@@ -2681,7 +3002,7 @@ if (lifeTimeline) {
     syncStateFromDom();
   });
 
-  lifeTimeline.addEventListener("dragend", () => {
+  leftColumn.addEventListener("dragend", () => {
     draggedTaskBlock.forEach((item) => item.classList.remove("is-dragging"));
     draggedTaskBlock = [];
     draggedCalendarLinkId = null;
@@ -2700,6 +3021,7 @@ document.addEventListener("click", () => {
 });
 
 applySavedState(savedOrganiserState);
+loadStickyPreferences();
 leftScroller?.resetAround(getWeekIndex(new Date()));
 rightScroller?.resetAround(getDayNumber(new Date()));
 syncStateFromDom();

@@ -38,6 +38,32 @@
             <span class="checkbox-control"></span>
             <span class="option-label">Weather (WIP)</span>
           </label>
+          <h2>Sticky Groups</h2>
+          <label class="metadata-option">
+            <input type="checkbox" data-sticky-toggle="day" checked />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Days</span>
+          </label>
+          <label class="metadata-option">
+            <input type="checkbox" data-sticky-toggle="week" checked />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Weeks</span>
+          </label>
+          <label class="metadata-option">
+            <input type="checkbox" data-sticky-toggle="month" />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Months</span>
+          </label>
+          <label class="metadata-option">
+            <input type="checkbox" data-sticky-toggle="quarter" />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Quarters</span>
+          </label>
+          <label class="metadata-option">
+            <input type="checkbox" data-sticky-toggle="year" />
+            <span class="checkbox-control"></span>
+            <span class="option-label">Years</span>
+          </label>
           <h2>Data</h2>
           <button class="data-action" type="button" data-export-state>Export</button>
           <button class="data-action" type="button" data-import-trigger>Import</button>
@@ -59,6 +85,7 @@
           data-today-jump
           hidden
         ></button>
+        <div class="sticky-stack" data-sticky-stack></div>
         <div class="life-timeline" id="life-timeline" aria-label="Life timeline"></div>
       </section>
       <section class="right-column" id="timeline" aria-label="Day timeline">
