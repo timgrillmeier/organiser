@@ -3,7 +3,8 @@ const lifeTimeline = document.querySelector("#life-timeline");
 const menuButton = document.querySelector(".menu-button");
 const metadataMenu = document.querySelector(".metadata-menu");
 const metadataToggles = document.querySelectorAll("[data-metadata-toggle]");
-const nowJumpButton = document.querySelector(".now-jump-button");
+const nowJumpButton = document.querySelector("#timeline .now-jump-button");
+const todayJumpButton = document.querySelector("[data-today-jump]");
 const exportStateButton = document.querySelector("[data-export-state]");
 const importTriggerButton = document.querySelector("[data-import-trigger]");
 const importStateInput = document.querySelector("[data-import-state]");
@@ -1852,6 +1853,9 @@ const leftScroller = lifeTimeline
         );
       },
       minItems: 2,
+      afterMount() {
+        updateTodayJumpButton();
+      },
     })
   : null;
 
@@ -1865,19 +1869,10 @@ const rightScroller = timeline
       },
       afterMount() {
         placeNowMarker();
-        updateDayHeaderHeightVariable();
         updateNowJumpButton();
       },
     })
   : null;
-
-function updateDayHeaderHeightVariable() {
-  const dayHeader = document.querySelector(".day-header");
-
-  if (timeline && dayHeader) {
-    timeline.style.setProperty("--day-header-height", `${dayHeader.offsetHeight}px`);
-  }
-}
 
 function updateNowPosition() {
   nowMarker.style.top = `${getDayProgress(new Date())}%`;
@@ -1927,6 +1922,16 @@ function updateNow() {
   updateCurrentPeriodTime();
 }
 
+function getTodaySectionScrollTop(section) {
+  const scroller = lifeTimeline.parentElement;
+
+  return (
+    scroller.scrollTop +
+    section.getBoundingClientRect().top -
+    scroller.getBoundingClientRect().top
+  );
+}
+
 function positionLifeTimelineAtToday() {
   if (!lifeTimeline || !leftScroller) {
     return;
@@ -1943,10 +1948,46 @@ function positionLifeTimelineAtToday() {
     return;
   }
 
-  lifeTimeline.parentElement.scrollTop +=
-    currentPeriod.getBoundingClientRect().top -
-    lifeTimeline.parentElement.getBoundingClientRect().top;
+  lifeTimeline.parentElement.scrollTop = getTodaySectionScrollTop(currentPeriod);
   leftScroller.update();
+}
+
+function smoothlyPositionLifeTimelineAtToday() {
+  const currentPeriod = lifeTimeline?.querySelector(".current-period-day");
+
+  if (!currentPeriod) {
+    positionLifeTimelineAtToday();
+    updateTodayJumpButton();
+    return;
+  }
+
+  leftScroller.suspendEdgeShift(900);
+  lifeTimeline.parentElement.scrollTo({
+    top: getTodaySectionScrollTop(currentPeriod),
+    behavior: "smooth",
+  });
+}
+
+function updateTodayJumpButton() {
+  if (!lifeTimeline || !todayJumpButton || !leftScroller) {
+    return;
+  }
+
+  const currentPeriod = lifeTimeline.querySelector(".current-period-day");
+  let isAbove;
+  let isBelow;
+
+  if (currentPeriod) {
+    const viewRect = lifeTimeline.parentElement.getBoundingClientRect();
+    const sectionRect = currentPeriod.getBoundingClientRect();
+    isAbove = sectionRect.bottom < viewRect.top;
+    isBelow = sectionRect.top > viewRect.bottom;
+  } else {
+    isAbove = getWeekIndex(new Date()) < leftScroller.firstIndex;
+    isBelow = !isAbove;
+  }
+
+  applyJumpButtonState(todayJumpButton, isAbove, isBelow, "today");
 }
 
 function applyDayMetadata(day) {
@@ -2070,14 +2111,18 @@ function updateNowJumpButton() {
     isBelow = !isAbove;
   }
 
-  nowJumpButton.hidden = false;
-  nowJumpButton.classList.toggle("is-visible", isAbove || isBelow);
-  nowJumpButton.classList.toggle("is-above", isAbove);
-  nowJumpButton.classList.toggle("is-below", isBelow);
-  nowJumpButton.dataset.nowDirection = isBelow ? "below" : "above";
-  nowJumpButton.setAttribute(
+  applyJumpButtonState(nowJumpButton, isAbove, isBelow, "now");
+}
+
+function applyJumpButtonState(button, isAbove, isBelow, target) {
+  button.hidden = false;
+  button.classList.toggle("is-visible", isAbove || isBelow);
+  button.classList.toggle("is-above", isAbove);
+  button.classList.toggle("is-below", isBelow);
+  button.dataset.nowDirection = isBelow ? "below" : "above";
+  button.setAttribute(
     "aria-label",
-    isBelow ? "Jump down to now" : "Jump up to now"
+    isBelow ? `Jump down to ${target}` : `Jump up to ${target}`
   );
 }
 
@@ -2148,6 +2193,13 @@ if (nowJumpButton) {
     const anchor =
       nowJumpButton.dataset.nowDirection === "below" ? "bottom" : "top";
     smoothlyPositionNowMarker(anchor);
+  });
+}
+
+if (todayJumpButton) {
+  todayJumpButton.addEventListener("click", smoothlyPositionLifeTimelineAtToday);
+  lifeTimeline?.parentElement.addEventListener("scroll", updateTodayJumpButton, {
+    passive: true,
   });
 }
 
@@ -2651,13 +2703,12 @@ applySavedState(savedOrganiserState);
 leftScroller?.resetAround(getWeekIndex(new Date()));
 rightScroller?.resetAround(getDayNumber(new Date()));
 syncStateFromDom();
-updateDayHeaderHeightVariable();
 updateNow();
 requestAnimationFrame(() => {
   positionLifeTimelineAtToday();
-  updateDayHeaderHeightVariable();
   positionTimelineAtCurrentTime();
   updateNowJumpButton();
+  updateTodayJumpButton();
   requestAnimationFrame(() => {
     positionLifeTimelineAtToday();
     positionTimelineAtCurrentTime();
@@ -2665,22 +2716,22 @@ requestAnimationFrame(() => {
 });
 window.addEventListener("load", () => {
   positionLifeTimelineAtToday();
-  updateDayHeaderHeightVariable();
   positionTimelineAtCurrentTime();
   updateNowJumpButton();
+  updateTodayJumpButton();
   setTimeout(() => {
     positionLifeTimelineAtToday();
-    updateDayHeaderHeightVariable();
     positionTimelineAtCurrentTime();
     updateNowJumpButton();
+    updateTodayJumpButton();
   }, 0);
 });
-window.addEventListener("resize", updateDayHeaderHeightVariable);
 setInterval(updateNowPosition, 10000);
 setInterval(updateNowLabel, 1000);
 setInterval(refreshToday, 1000);
 setInterval(updateCurrentPeriodTime, 1000);
 setInterval(updateNowJumpButton, 1000);
+setInterval(updateTodayJumpButton, 1000);
 setInterval(calibrateDayMetadata, 1000 * 60 * 60);
 
 window.organiserStore = {
